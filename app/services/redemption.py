@@ -8,11 +8,12 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload, selectinload, sessionmaker
 
-from ..models import Account, CDK, DeliveryItem, Redelivery, RedeliveryItem, Redemption, RedemptionCDK, utcnow
+from ..models import Account, CDK, DeliveryItem, OperationTask, Redelivery, RedeliveryItem, Redemption, RedemptionCDK, utcnow
 from ..security import SecurityManager
 from ..time import to_china_iso
 from .cdk import cdk_email_condition, effective_cdk_email_type
-from .validator import TokenValidator, persist_validation_result
+from .operations import add_operation_log, complete_operation_task, start_operation_task
+from .validator import TokenValidator, persist_validation_result, validation_result_details
 
 
 class RedemptionError(ValueError):
@@ -63,6 +64,21 @@ class RedemptionService:
         self.security = security
         self.validator = validator
         self.redelivery_window_seconds = validator.settings.redelivery_window_seconds
+
+    @staticmethod
+    def _operation_task(session: Session, redemption: Redemption) -> OperationTask:
+        task = session.get(OperationTask, redemption.id)
+        if not task:
+            task = OperationTask(
+                id=redemption.id,
+                task_type="redemption",
+                resource_id=redemption.id,
+                status="queued",
+                total=redemption.requested_count,
+            )
+            session.add(task)
+            session.flush()
+        return task
 
     @staticmethod
     def normalize_codes(codes: list[str]) -> list[str]:
@@ -141,6 +157,18 @@ class RedemptionService:
                 )
                 ordinal += 1
         session.flush()
+        add_operation_log(
+            session,
+            operation_type="redemption",
+            outcome="redelivery_ready",
+            resource_id=redelivery.id,
+            message="兑换请求已创建补发任务",
+            details={
+                "delivery_type": "redelivery",
+                "requested_count": redelivery.delivered_count,
+                "source_redemption_ids": sorted({candidate.source_redemption.id for candidate in candidates}),
+            },
+        )
         return redelivery
 
     def create(
@@ -266,6 +294,16 @@ class RedemptionService:
                 )
             )
         session.flush()
+        task = self._operation_task(session, redemption)
+        add_operation_log(
+            session,
+            operation_type="redemption",
+            outcome="queued",
+            task_id=task.id,
+            resource_id=redemption.id,
+            message="兑换请求已创建，等待验活",
+            details={"requested_count": redemption.requested_count, "input_count": redemption.input_count},
+        )
         return redemption
 
     @staticmethod
@@ -296,6 +334,9 @@ class RedemptionService:
                 account.status = "reserved"
                 account.reserved_by = redemption_id
                 account.reserved_until = lease_until
+            task = session.get(OperationTask, redemption_id)
+            if task and task.status == "running":
+                task.total = max(task.total, task.processed + len(reserved))
             return reserved
 
     def _load_reserved_accounts(self, redemption_id: str, ids: list[str]) -> list[Account]:
@@ -332,6 +373,28 @@ class RedemptionService:
                     preserve_reservation=True,
                     previous_status=by_id[account.id].previous_status,
                 )
+                task = session.get(OperationTask, redemption_id)
+                if task and task.status == "running":
+                    task.processed += 1
+                    if result.outcome == "valid":
+                        task.valid_count += 1
+                    elif result.outcome == "invalid":
+                        task.invalid_count += 1
+                    else:
+                        task.inconclusive_count += 1
+                    if result.recoverable:
+                        task.recoverable_count += 1
+                    task.updated_at = utcnow()
+                    add_operation_log(
+                        session,
+                        operation_type="redemption",
+                        outcome=result.outcome,
+                        task_id=task.id,
+                        resource_id=redemption_id,
+                        account_id=current.id,
+                        message=result.message or f"兑换验活结果：{result.outcome}",
+                        details=validation_result_details(result),
+                    )
                 if result.outcome == "valid":
                     valid.append(by_id[account.id])
         return valid
@@ -339,7 +402,7 @@ class RedemptionService:
     def _release_redemption(self, redemption_id: str, *, message: str, code: str) -> None:
         with self.factory.begin() as session:
             redemption = session.get(Redemption, redemption_id)
-            if not redemption or redemption.status == "completed":
+            if not redemption or redemption.status in {"completed", "failed"}:
                 return
             for relation in session.scalars(
                 select(RedemptionCDK).where(RedemptionCDK.redemption_id == redemption_id)
@@ -358,13 +421,42 @@ class RedemptionService:
             redemption.error_code = code
             redemption.error_message = message
             redemption.completed_at = utcnow()
+            task = self._operation_task(session, redemption)
+            if task.status != "failed":
+                complete_operation_task(task, self.validator.settings, status="failed", error_message=message)
+                add_operation_log(
+                    session,
+                    operation_type="redemption",
+                    outcome="failed",
+                    task_id=task.id,
+                    resource_id=redemption_id,
+                    message=message,
+                    details={"error_code": code},
+                )
 
     def process(self, redemption_id: str) -> None:
+        try:
+            self._process(redemption_id)
+        except Exception:
+            self._release_redemption(redemption_id, message="兑换任务执行失败，请稍后重试", code="redemption_failed")
+
+    def _process(self, redemption_id: str) -> None:
         with self.factory.begin() as session:
             redemption = session.get(Redemption, redemption_id)
-            if not redemption or redemption.status not in {"queued", "processing"}:
+            if not redemption or redemption.status != "queued":
                 return
             redemption.status = "processing"
+            task = self._operation_task(session, redemption)
+            start_operation_task(task)
+            add_operation_log(
+                session,
+                operation_type="redemption",
+                outcome="started",
+                task_id=task.id,
+                resource_id=redemption_id,
+                message="兑换任务开始验活并补位",
+                details={"requested_count": redemption.requested_count},
+            )
             relations = session.scalars(
                 select(RedemptionCDK)
                 .options(joinedload(RedemptionCDK.cdk))
@@ -417,6 +509,17 @@ class RedemptionService:
             redemption.status = "completed"
             redemption.delivered_count = delivered_count
             redemption.completed_at = utcnow()
+            task = self._operation_task(session, redemption)
+            complete_operation_task(task, self.validator.settings)
+            add_operation_log(
+                session,
+                operation_type="redemption",
+                outcome="completed",
+                task_id=task.id,
+                resource_id=redemption_id,
+                message="兑换验活及账号分配已完成，等待导出",
+                details={"requested_count": redemption.requested_count, "delivered_count": delivered_count},
+            )
 
     def recover_stale_reservations(self) -> int:
         with self.factory.begin() as session:
@@ -425,25 +528,26 @@ class RedemptionService:
                 select(Account).where(Account.status == "reserved", Account.reserved_until < now)
             ).all()
             redemption_ids = {account.reserved_by for account in stale if account.reserved_by}
+            interrupted_ids = set(session.scalars(
+                select(Redemption.id)
+                .join(OperationTask, OperationTask.id == Redemption.id)
+                .where(
+                    Redemption.status.in_({"queued", "processing"}),
+                    OperationTask.status == "failed",
+                )
+            ).all())
             for account in stale:
                 account.status = "available"
                 account.reserved_by = None
                 account.reserved_until = None
-            for redemption_id in redemption_ids:
-                redemption = session.get(Redemption, redemption_id)
-                if redemption and redemption.status in {"queued", "processing"}:
-                    redemption.status = "failed"
-                    redemption.error_code = "reservation_expired"
-                    redemption.error_message = "兑换任务超时，预约已释放"
-                    redemption.completed_at = now
-                    for relation in session.scalars(
-                        select(RedemptionCDK).where(RedemptionCDK.redemption_id == redemption.id)
-                    ).all():
-                        cdk = session.get(CDK, relation.cdk_id)
-                        if cdk:
-                            cdk.reserved_quota = max(0, cdk.reserved_quota - relation.reserved_quantity)
-                            refresh_cdk_status(cdk)
-            return len(stale)
+        for redemption_id in redemption_ids | interrupted_ids:
+            interrupted = redemption_id in interrupted_ids
+            self._release_redemption(
+                redemption_id,
+                message="服务重启，兑换任务已中断" if interrupted else "兑换任务超时，预约已释放",
+                code="redemption_interrupted" if interrupted else "reservation_expired",
+            )
+        return len(stale)
 
 
 def serialize_redemption(

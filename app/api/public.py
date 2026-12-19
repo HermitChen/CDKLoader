@@ -360,14 +360,6 @@ async def create_redemption(
         raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message, "details": exc.details}) from exc
 
     if isinstance(redemption, Redelivery):
-        add_operation_log(
-            db,
-            operation_type="redemption",
-            outcome="redelivery_ready",
-            resource_id=redemption.id,
-            message="兑换请求已创建补发任务",
-            details={"delivery_type": "redelivery", "requested_count": redemption.delivered_count},
-        )
         db.commit()
         db.expire_all()
         current_redelivery = _load_redelivery(db, redemption.id)
@@ -375,14 +367,6 @@ async def create_redemption(
             raise HTTPException(status_code=500, detail="补发任务创建失败")
         return JSONResponse(status_code=200, content=serialize_redelivery(current_redelivery, request.app.state.security))
 
-    add_operation_log(
-        db,
-        operation_type="redemption",
-        outcome=redemption.status,
-        resource_id=redemption.id,
-        message="兑换请求已创建",
-        details={"requested_count": redemption.requested_count, "input_count": redemption.input_count},
-    )
     db.commit()
     wait_requested = bool(prefer and "wait=3" in prefer)
     if redemption.status == "queued" and wait_requested:

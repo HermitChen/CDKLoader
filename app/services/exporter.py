@@ -698,7 +698,7 @@ def build_redelivery_archive_to_path(
     *,
     temporary_path: str | Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
-) -> tuple[Path, int, bool, str | None]:
+) -> tuple[Path, int, bool, str | None, bool]:
     redelivery = session.get(Redelivery, redelivery_id)
     if not redelivery:
         raise ValueError("补发任务不存在")
@@ -708,11 +708,11 @@ def build_redelivery_archive_to_path(
     export_directory = Path(directory).resolve()
     export_directory.mkdir(parents=True, exist_ok=True)
     if artifact := redelivery_artifact_path(session, redelivery, export_directory):
-        return artifact, redelivery.delivered_count, True, None
+        return artifact, redelivery.delivered_count, True, None, True
 
     source_redemption = reusable_redemption_for_redelivery(session, redelivery_id)
     if source_redemption:
-        artifact, total, _ = build_redemption_archive_to_path(
+        artifact, total, reused_artifact = build_redemption_archive_to_path(
             session,
             source_redemption.id,
             security,
@@ -722,7 +722,7 @@ def build_redelivery_archive_to_path(
         )
         redelivery.export_file_name = artifact.name
         session.flush()
-        return artifact, total, True, source_redemption.id
+        return artifact, total, True, source_redemption.id, reused_artifact
 
     deliveries = load_export_deliveries(session, redelivery_id=redelivery_id)
     if not deliveries:
@@ -740,7 +740,7 @@ def build_redelivery_archive_to_path(
     publish_export_artifact(temporary, target)
     redelivery.export_file_name = target.name
     session.flush()
-    return target, len(deliveries), False, None
+    return target, len(deliveries), False, None, False
 
 
 def persist_redelivery_download(
@@ -749,7 +749,7 @@ def persist_redelivery_download(
     security: SecurityManager,
     directory: str | Path,
 ) -> StoredExportArtifact:
-    artifact, _, _, _ = build_redelivery_archive_to_path(
+    artifact, _, _, _, _ = build_redelivery_archive_to_path(
         session,
         redelivery_id,
         security,

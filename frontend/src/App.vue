@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { completeRedemption } from './redemption.js'
 import {
   Activity,
   Archive,
@@ -1713,19 +1714,6 @@ function newIdempotencyKey() {
   return window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`
 }
 
-async function pollRedemption(id, token) {
-  for (let attempt = 0; attempt < 600; attempt += 1) {
-    await new Promise((resolve) => window.setTimeout(resolve, 700))
-    const result = await request(`/redemptions/${id}?token=${encodeURIComponent(token)}`)
-    redeemState.value = result
-    if (result.status === 'completed') {
-      return
-    }
-    if (result.status === 'failed') throw new ApiError(result.error_message || '兑换失败')
-  }
-  throw new ApiError('任务等待超时，请稍后使用原任务凭证查询。')
-}
-
 function closeExportStream() {
   if (exportSocket) {
     exportSocket.close()
@@ -1821,21 +1809,12 @@ async function redeem() {
       },
       body: JSON.stringify({ codes: publicCodes.value }),
     })
-    redeemState.value = result
-    if (result.delivery_type === 'redelivery') {
-      redeemStage.value = result.message || 'CDK 已兑换，正在准备补发导出'
-      await startExportTask(`/redeliveries/${result.id}/export`, result.task_token)
-      redeemState.value = { ...result, status: 'redelivery_completed' }
-      return
-    }
-    if (result.status === 'completed') {
-      await startExportTask(`/redemptions/${result.id}/export`, result.task_token)
-    } else if (result.status === 'failed') {
-      throw new ApiError(result.error_message || '兑换失败')
-    } else {
-      redeemStage.value = '正在验活并补位'
-      await pollRedemption(result.id, result.task_token)
-    }
+    await completeRedemption(result, {
+      request,
+      startExportTask,
+      onProgress: (progress) => { redeemState.value = progress },
+      onStage: (stage) => { redeemStage.value = stage },
+    })
   } catch (error) {
     redeemError.value = error.message
   } finally {
@@ -2036,7 +2015,7 @@ onUnmounted(() => {
         <div class="logs-task-subsection">
           <ToolbarShell class="list-toolbar" stack-on-mobile>
             <template #start><div class="selection-actions"><div class="list-summary"><span>任务</span><strong>{{ operationTaskTotal }}</strong><span>条</span></div><RefreshCw :size="15" class="task-refresh-icon" /><span v-if="accountValidationTask?.status === 'running'" class="task-live-label">验活任务实时更新</span></div></template>
-            <template #end><div class="filter-group"><FilterSelect v-model="operationTaskFilters.task_type" :options="[{ label: '全部任务', value: '' }, { label: '手动验活', value: 'manual_validation' }, { label: '导入预验活', value: 'account_import_validation' }, { label: '兑换导出', value: 'redemption_export' }, { label: '补发导出', value: 'redelivery_export' } ]" size="sm" aria-label="任务类型筛选" @update:model-value="filterOperationTasks" /><FilterSelect v-model="operationTaskFilters.status" :options="[{ label: '全部状态', value: '' }, { label: '排队中', value: 'queued' }, { label: '处理中', value: 'running' }, { label: '已完成', value: 'completed' }, { label: '失败', value: 'failed' } ]" size="sm" aria-label="任务状态筛选" @update:model-value="filterOperationTasks" /></div></template>
+            <template #end><div class="filter-group"><FilterSelect v-model="operationTaskFilters.task_type" :options="[{ label: '全部任务', value: '' }, { label: '手动验活', value: 'manual_validation' }, { label: '导入预验活', value: 'account_import_validation' }, { label: '兑换', value: 'redemption' }, { label: '兑换导出', value: 'redemption_export' }, { label: '补发导出', value: 'redelivery_export' } ]" size="sm" aria-label="任务类型筛选" @update:model-value="filterOperationTasks" /><FilterSelect v-model="operationTaskFilters.status" :options="[{ label: '全部状态', value: '' }, { label: '排队中', value: 'queued' }, { label: '处理中', value: 'running' }, { label: '已完成', value: 'completed' }, { label: '失败', value: 'failed' } ]" size="sm" aria-label="任务状态筛选" @update:model-value="filterOperationTasks" /></div></template>
           </ToolbarShell>
           <TableShell class="data-table operation-tasks-table" :show-empty="!operationTasks.length" :empty-colspan="6" empty-title="暂无操作任务" empty-description="验活或导出后会显示任务进度。" variant="soft" size="sm">
             <template #head><tr><th>任务</th><th>类型</th><th>进度</th><th>结果</th><th>创建时间（东八区）</th><th>状态</th></tr></template>
@@ -2056,7 +2035,7 @@ onUnmounted(() => {
             <template #start><div class="selection-actions"><div class="list-summary"><span>日志</span><strong>{{ operationLogTotal }}</strong><span>条</span></div></div></template>
             <template #end><div class="filter-group"><div class="search-field"><Search :size="15" /><NInput v-model="operationLogFilters.q" size="sm" placeholder="搜索任务、账号或消息" aria-label="搜索操作日志" @keyup.enter="searchOperationLogs" /></div><FilterSelect v-model="operationLogFilters.operation_type" :options="[{ label: '全部操作', value: '' }, { label: '手动验活', value: 'manual_validation' }, { label: '导入预验活', value: 'account_import_validation' }, { label: '兑换导出', value: 'redemption_export' }, { label: '补发导出', value: 'redelivery_export' }, { label: '账号导入', value: 'account_import' }, { label: '兑换', value: 'redemption' } ]" size="sm" aria-label="操作类型筛选" @update:model-value="searchOperationLogs" /><FilterSelect v-model="operationLogFilters.outcome" :options="[{ label: '全部结果', value: '' }, { label: '有效', value: 'valid' }, { label: '无效', value: 'invalid' }, { label: '待确认', value: 'inconclusive' }, { label: '跳过', value: 'skipped' }, { label: '失败', value: 'failed' }, { label: '已完成', value: 'completed' } ]" size="sm" aria-label="日志结果筛选" @update:model-value="searchOperationLogs" /></div></template>
           </ToolbarShell>
-          <TableShell class="data-table operation-logs-table" :show-empty="!operationLogs.length" :empty-colspan="5" empty-title="暂无操作日志" empty-description="当前筛选没有匹配记录。" variant="soft" size="sm"><template #head><tr><th>时间（东八区）</th><th>操作</th><th>账号</th><th>结果</th><th>消息</th></tr></template><tr v-for="log in operationLogs" :key="log.id"><td>{{ formatDate(log.created_at) }}</td><td><b>{{ taskTypeLabel(log.operation_type) }}</b><small>{{ log.task_id ? `任务 ${log.task_id.slice(0, 8)}` : (log.resource_id ? `资源 ${log.resource_id.slice(0, 8)}` : '—') }}</small></td><td><b>{{ log.account_email || '—' }}</b><small>{{ log.account_id || '—' }}</small></td><td><StatusPill :label="outcomeLabel(log.outcome)" :tone="statusTone(log.outcome)" size="xs" radius="rounded" /></td><td><span class="log-message" :title="log.message">{{ log.message || '—' }}</span></td></tr></TableShell>
+          <TableShell class="data-table operation-logs-table" :show-empty="!operationLogs.length" :empty-colspan="5" empty-title="暂无操作日志" empty-description="当前筛选没有匹配记录。" variant="soft" size="sm"><template #head><tr><th>时间（东八区）</th><th>操作</th><th>账号</th><th>结果</th><th>消息</th></tr></template><tr v-for="log in operationLogs" :key="log.id"><td>{{ formatDate(log.created_at) }}</td><td><b>{{ taskTypeLabel(log.operation_type) }}</b><small v-if="log.task_id">任务 {{ log.task_id.slice(0, 8) }}</small><small v-if="log.resource_id && log.resource_id !== log.task_id">资源 {{ log.resource_id.slice(0, 8) }}</small><small v-if="!log.task_id && !log.resource_id">—</small></td><td><b>{{ log.account_email || '—' }}</b><small>{{ log.account_id || '—' }}</small></td><td><StatusPill :label="outcomeLabel(log.outcome)" :tone="statusTone(log.outcome)" size="xs" radius="rounded" /></td><td><span class="log-message" :title="log.message">{{ log.message || '—' }}</span></td></tr></TableShell>
           <div v-if="operationLogTotal" class="pagination-bar" aria-label="操作日志分页"><span>{{ pageRange(operationLogTotal, operationLogPage, operationLogPageSize) }}</span><div class="pagination-controls"><FilterSelect class="page-size-select" v-model="operationLogPageSize" :options="pageSizeOptions" size="sm" aria-label="操作日志每页条数" @update:model-value="changeOperationLogPageSize" /><NButton type="button" variant="outline" size="xs" icon-only title="上一页" :disabled="operationLogPage <= 1" @click="changeOperationLogPage(-1)"><ChevronLeft :size="15" /></NButton><strong>{{ operationLogPage }} / {{ pageCount(operationLogTotal, operationLogPageSize) }}</strong><NButton type="button" variant="outline" size="xs" icon-only title="下一页" :disabled="operationLogPage >= pageCount(operationLogTotal, operationLogPageSize)" @click="changeOperationLogPage(1)"><ChevronRight :size="15" /></NButton></div></div>
         </div>
       </section>

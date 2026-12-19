@@ -483,6 +483,13 @@ def test_redelivery_export_reuses_archive_and_enforces_window(client, admin_head
     assert current["status"] == "completed"
     assert current["file_name"] == initial_file_name
     assert (Path(settings.export_dir) / current["file_name"]).read_bytes() == initial_bytes
+    logs = client.get(
+        "/api/v1/admin/operation-logs", headers=admin_headers, params={"task_id": task["id"]},
+    ).json()["items"]
+    completed_log = next(log for log in logs if log["outcome"] == "completed")
+    assert completed_log["details"]["reused_source_artifact"] is True
+    assert completed_log["details"]["artifact_action"] == "reused"
+    assert completed_log["details"]["source_redemption_id"] == initial_body["id"]
 
     reused = client.post(export_path, params={"token": redelivery_body["task_token"]})
     assert reused.status_code == 200
@@ -509,6 +516,38 @@ def test_redelivery_export_reuses_archive_and_enforces_window(client, admin_head
     assert expired_download.status_code == 410
     expired_reuse = client.post(export_path, params={"token": redelivery_body["task_token"]})
     assert expired_reuse.status_code == 410
+
+
+def test_redelivery_export_reports_creation_when_initial_archive_does_not_exist(client, admin_headers, settings):
+    _import_accounts(client, admin_headers)
+    code = _generate_cdks(client, admin_headers, count=1)[0]
+    initial = client.post(
+        "/api/v1/redemptions", json={"codes": [code]},
+        headers={"Idempotency-Key": "initial-without-export", "Prefer": "wait=3"},
+    ).json()
+    assert initial["status"] == "completed"
+    assert not list(Path(settings.export_dir).glob("*.zip"))
+    redelivery = client.post(
+        "/api/v1/redemptions", json={"codes": [code]},
+        headers={"Idempotency-Key": "second-request-without-export", "Prefer": "wait=3"},
+    ).json()
+    export_path = f"/api/v1/redeliveries/{redelivery['id']}/export"
+    task = client.post(export_path, params={"token": redelivery["task_token"]}).json()
+    with client.websocket_connect(f"{export_path}/{task['id']}/ws?token={redelivery['task_token']}") as websocket:
+        for _ in range(50):
+            current = websocket.receive_json()
+            if current["status"] in {"completed", "failed"}:
+                break
+    assert current["status"] == "completed"
+    assert (Path(settings.export_dir) / current["file_name"]).is_file()
+    logs = client.get(
+        "/api/v1/admin/operation-logs", headers=admin_headers, params={"task_id": task["id"]},
+    ).json()["items"]
+    completed_log = next(log for log in logs if log["outcome"] == "completed")
+    assert completed_log["details"]["source_redemption_id"] == initial["id"]
+    assert completed_log["details"]["reused_source_artifact"] is False
+    assert completed_log["details"]["artifact_action"] == "created"
+    assert completed_log["message"] == "补发导出已根据首次交付账号生成文件"
 
 
 def test_redelivery_direct_download_reuses_initial_archive(client, admin_headers):

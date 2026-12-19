@@ -10,8 +10,8 @@ import pytest
 from sqlalchemy import text
 
 from app.database import apply_compatibility_migrations
-from app.models import OperationLog, OperationTask, utcnow
-from app.services.operations import cleanup_operation_data, export_directory
+from app.models import Account, CDK, OperationLog, OperationTask, Redemption, utcnow
+from app.services.operations import cleanup_operation_data, export_directory, mark_interrupted_tasks
 from app.services.validator import ValidationResult
 
 
@@ -234,6 +234,112 @@ def test_public_export_task_reports_progress_and_supports_range_download(client,
     assert partial.status_code == 206
     assert partial.headers["content-range"].startswith("bytes 0-31/")
     assert len(partial.content) == 32
+
+
+@pytest.mark.parametrize("first_outcome", ["invalid", "inconclusive"])
+def test_redemption_task_logs_validation_replacements_and_completion_once(
+    client, admin_headers, monkeypatch, first_outcome,
+):
+    _import_accounts(client, admin_headers, count=2)
+    results = iter([ValidationResult(first_outcome), ValidationResult("valid")])
+    monkeypatch.setattr(client.app.state.validator, "validate", lambda _account: next(results))
+    code = client.post(
+        "/api/v1/admin/cdks/generate", headers=admin_headers, json={"count": 1, "quota": 1},
+    ).json()["codes"][0]
+    response = client.post(
+        "/api/v1/redemptions", json={"codes": [code]},
+        headers={"Idempotency-Key": "logged-redemption", "Prefer": "wait=3"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    task_url = f"/api/v1/admin/operation-tasks/{body['id']}"
+    task = client.get(task_url, headers=admin_headers).json()
+    assert task["task_type"] == "redemption"
+    assert task["resource_id"] == body["id"]
+    assert task["status"] == "completed"
+    assert task["started_at"] and task["completed_at"]
+    assert task["processed"] == task["total"] == 2
+    assert task["valid_count"] == 1
+    assert task[f"{first_outcome}_count"] == 1
+    logs = list(reversed(task["logs"]))
+    assert [log["outcome"] for log in logs] == ["queued", "started", first_outcome, "valid", "completed"]
+    assert all(log["task_id"] == log["resource_id"] == body["id"] for log in logs)
+    assert logs[-1]["details"]["delivered_count"] == 1
+    assert "等待导出" in logs[-1]["message"]
+    assert "task-access-" not in json.dumps(logs)
+    assert "task-refresh-" not in json.dumps(logs)
+
+    replay = client.post(
+        "/api/v1/redemptions", json={"codes": [code]},
+        headers={"Idempotency-Key": "logged-redemption", "Prefer": "wait=3"},
+    )
+    assert replay.json()["id"] == body["id"]
+    assert client.get(task_url, headers=admin_headers).json()["logs"] == task["logs"]
+
+
+@pytest.mark.parametrize("raise_error", [False, True])
+def test_failed_redemption_completes_operation_task_and_releases_inventory(
+    client, admin_headers, monkeypatch, raise_error,
+):
+    _import_accounts(client, admin_headers)
+    def validate(_account):
+        if raise_error:
+            raise RuntimeError("private validation error")
+        return ValidationResult("inconclusive", "transient")
+    monkeypatch.setattr(client.app.state.validator, "validate", validate)
+    code = client.post(
+        "/api/v1/admin/cdks/generate", headers=admin_headers, json={"count": 1, "quota": 1},
+    ).json()["codes"][0]
+    response = client.post(
+        "/api/v1/redemptions", json={"codes": [code]},
+        headers={"Idempotency-Key": "failed-logged-redemption", "Prefer": "wait=3"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "failed"
+    task = client.get(f"/api/v1/admin/operation-tasks/{body['id']}", headers=admin_headers).json()
+    assert task["status"] == "failed"
+    assert task["error_message"] == body["error_message"]
+    assert task["logs"][0]["outcome"] == "failed"
+    assert "private validation error" not in json.dumps(task)
+    with client.app.state.session_factory() as session:
+        account = session.query(Account).one()
+        cdk = session.query(CDK).one()
+        assert account.status == "available"
+        assert account.reserved_by is None
+        assert cdk.reserved_quota == 0
+        assert cdk.remaining_quota == 1
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_redemption_recovery_keeps_operation_task_and_business_state_aligned(
+    client, admin_headers, settings, interrupted,
+):
+    _import_accounts(client, admin_headers)
+    code = client.post(
+        "/api/v1/admin/cdks/generate", headers=admin_headers, json={"count": 1, "quota": 1},
+    ).json()["codes"][0]
+    service = client.app.state.redemption_service
+    with client.app.state.session_factory.begin() as session:
+        redemption = service.create(session, codes=[code], idempotency_key="interrupted-redemption", client_ip="test")
+        redemption_id = redemption.id
+        redemption.status = "processing"
+        session.get(OperationTask, redemption_id).status = "running"
+        cdk_id = session.query(CDK).one().id
+    service._reserve_accounts(redemption_id, cdk_id, 1, set())
+    if interrupted:
+        assert mark_interrupted_tasks(client.app.state.session_factory, settings) == 1
+    else:
+        with client.app.state.session_factory.begin() as session:
+            session.query(Account).one().reserved_until = utcnow() - timedelta(seconds=1)
+    service.recover_stale_reservations()
+    with client.app.state.session_factory() as session:
+        assert session.get(Redemption, redemption_id).status == "failed"
+        assert session.get(OperationTask, redemption_id).status == "failed"
+        assert session.get(CDK, cdk_id).reserved_quota == 0
+        assert session.query(Account).one().reserved_by is None
+    task = client.get(f"/api/v1/admin/operation-tasks/{redemption_id}", headers=admin_headers).json()
+    assert sum(log["outcome"] == "failed" for log in task["logs"]) == 1
 
 
 def test_operation_retention_removes_expired_logs_tasks_and_artifacts(client, settings):
