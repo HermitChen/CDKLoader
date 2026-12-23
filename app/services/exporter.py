@@ -373,6 +373,12 @@ def _timestamped_zip_filename() -> str:
     return f"accounts_{china_now().strftime('%Y%m%d_%H%M%S')}.zip"
 
 
+def _write_archive_entry(archive: zipfile.ZipFile, filename: str, content: bytes) -> None:
+    # ZIP timestamps carry no timezone, so store China local time explicitly.
+    info = zipfile.ZipInfo(filename, date_time=china_now().timetuple()[:6])
+    archive.writestr(info, content, compress_type=archive.compression)
+
+
 def _write_source_profile_entries(
     archive: zipfile.ZipFile,
     accounts: list[Account],
@@ -381,8 +387,8 @@ def _write_source_profile_entries(
 ) -> None:
     for index, account in enumerate(accounts, start=1):
         stem = _archive_stem(account, index, used_stems)
-        archive.writestr(f"cpa/{stem}.json", _render_cpa(account, security))
-        archive.writestr(f"sub2api/{stem}_sub2api.json", _render_sub2api(account, security))
+        _write_archive_entry(archive, f"cpa/{stem}.json", _render_cpa(account, security))
+        _write_archive_entry(archive, f"sub2api/{stem}_sub2api.json", _render_sub2api(account, security))
 
 
 def _write_credentials_summary(
@@ -402,7 +408,7 @@ def _write_credentials_summary(
     ]
     body, _, _ = _render(records, "txt")
     filename = f"accounts_email_password_2fa_{china_now().strftime('%Y%m%d_%H%M%S')}.txt"
-    archive.writestr(filename, body)
+    _write_archive_entry(archive, filename, body)
 
 
 def build_account_archive(
@@ -421,7 +427,7 @@ def build_account_archive(
         )
         _write_credentials_summary(archive, accounts, security)
         for filename, content in additional_files or []:
-            archive.writestr(filename, content)
+            _write_archive_entry(archive, filename, content)
     return buffer.getvalue(), _timestamped_zip_filename(), "application/zip"
 
 
@@ -472,7 +478,7 @@ def build_delivery_archive_to_path(
                 if on_progress:
                     on_progress(processed, total)
             body, extension, _ = _render(records, settings.export_format)
-            archive.writestr(f"accounts_{settings.cdk_prefix}.{extension}", body)
+            _write_archive_entry(archive, f"accounts_{settings.cdk_prefix}.{extension}", body)
         _write_credentials_summary(archive, json_accounts, security)
 
     return target.name, "application/zip", total
@@ -517,7 +523,7 @@ def _build_delivery_download(deliveries: list[ExportDelivery], security: Securit
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for filename, content in rendered:
-            archive.writestr(filename, content)
+            _write_archive_entry(archive, filename, content)
     return buffer.getvalue(), _timestamped_zip_filename(), "application/zip"
 
 
