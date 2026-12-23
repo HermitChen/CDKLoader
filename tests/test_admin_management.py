@@ -11,7 +11,7 @@ from app.models import Account, CDK, DeliveryItem, Redemption, RedemptionCDK, ut
 from app.services.redemption import RedemptionService
 from app.time import china_day_bounds_utc, to_china_iso
 
-from test_workflows import _generate_cdks, _import_accounts
+from test_workflows import _generate_cdks, _import_accounts, _read_credentials_summary
 
 
 def test_account_filter_and_bulk_delete_skip_reserved(client, admin_headers):
@@ -218,7 +218,9 @@ def test_account_export_only_includes_selected_filtered_accounts(client, admin_h
 
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         names = sorted(archive.namelist())
+        assert _read_credentials_summary(archive) == f"{exported_account['email']}--------\n"
     assert names == [
+        names[0],
         f"cpa/{exported_account['email']}.json",
         f"sub2api/{exported_account['email']}_sub2api.json",
     ]
@@ -265,10 +267,13 @@ def test_source_profile_export_preserves_cpa_and_sub2api_credentials(client, adm
     )
     assert cpa_export.status_code == 200, cpa_export.text
     with zipfile.ZipFile(io.BytesIO(cpa_export.content)) as archive:
+        names = archive.namelist()
         assert archive.namelist() == [
             f"cpa/{cpa_email}.json",
             f"sub2api/{cpa_email}_sub2api.json",
+            names[-1],
         ]
+        assert _read_credentials_summary(archive) == f"{cpa_email}----cpa-password----cpa-two-factor\n"
         cpa_payload = json.loads(archive.read(f"cpa/{cpa_email}.json"))
         cpa_sub2api_payload = json.loads(archive.read(f"sub2api/{cpa_email}_sub2api.json"))
     assert cpa_payload["password"] == "cpa-password"
@@ -335,7 +340,9 @@ def test_source_profile_export_preserves_cpa_and_sub2api_credentials(client, adm
         assert names == [
             f"cpa/{sub2api_email}.json",
             f"sub2api/{sub2api_email}_sub2api.json",
+            names[-1],
         ]
+        assert _read_credentials_summary(archive) == f"{sub2api_email}----sub2api-password----sub2api-two-factor\n"
         sub2api_payload = json.loads(archive.read(f"sub2api/{sub2api_email}_sub2api.json"))
     exported_notes = json.loads(sub2api_payload["accounts"][0]["notes"])
     assert exported_notes["mailbox"]["password"] == "sub2api-password"

@@ -130,9 +130,14 @@ accounts_20260801_153045_<redemption-task-id>.zip
 accounts_20260801_153045_<redemption-task-id>.zip
 ├── cpa/
 │   └── user@example.com.json
-└── sub2api/
-    └── user@example.com_sub2api.json
+├── sub2api/
+│   └── user@example.com_sub2api.json
+└── accounts_email_password_2fa_20260801_153045.txt
 ```
+
+管理后台选中导出和 JSON 兑换导出都会在 ZIP 根目录附带账号清单，文件名中的时间采用东八区。TXT 使用 UTF-8 编码，无表头，每行一条账号，格式为 `email----password----2fa`；缺失的密码或 2FA 保留为空。清单仅包含本次导出的账号，多 CDK 的 JSON 账号合并到同一个清单中。CSV、TXT 格式的 CDK 仍按配置的字段导出。
+
+重新导入完整 ZIP 时会自动跳过这份清单，避免将 2FA 误识别为 Refresh Token。清单本身不含令牌，不支持单独作为账号导入文件；TXT 导入仍使用上文的 `email----password----refresh_token` 格式。已落盘的历史兑换文件和补发复用文件保持原样，新生成的 ZIP 才会包含清单。
 
 原始下载链接只能成功使用一次。若 CDK 已成功兑换，在管理后台“系统参数”的补发窗口内再次提交同一 CDK，系统会直接复用首次兑换任务已经落盘的文件，不会重新打包、验活、分配账号或扣减额度；每次补发仍使用新的单次下载链接。窗口结束后，公开页面不再支持补发，管理员可在账号池中按关联关系二次导出。已交付文件包含敏感凭据，请在受控环境中保存和传输。
 

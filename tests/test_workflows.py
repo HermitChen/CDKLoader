@@ -14,6 +14,13 @@ from app.models import Account, Redelivery, Redemption, utcnow
 from app.services.validator import ValidationResult
 
 
+def _read_credentials_summary(archive: zipfile.ZipFile) -> str:
+    names = [name for name in archive.namelist() if name.startswith("accounts_email_password_2fa_")]
+    assert len(names) == 1
+    assert re.fullmatch(r"accounts_email_password_2fa_\d{8}_\d{6}\.txt", names[0])
+    return archive.read(names[0]).decode("utf-8")
+
+
 def _import_accounts(client, admin_headers, count: int = 1):
     records = [
         {
@@ -218,6 +225,10 @@ def test_multi_cdk_redemption_delivers_zip_once(client, admin_headers):
         assert cpa_account["type"] == "web"
         assert sub2api_account["accounts"][0]["type"] == "oauth"
         assert sub2api_account["accounts"][0]["credentials"]["access_token"].startswith("access-")
+        assert set(_read_credentials_summary(archive).splitlines()) == {
+            "user-0@example.com--------",
+            "user-1@example.com--------",
+        }
 
     duplicate_download = client.get(
         f"/api/v1/redemptions/{body['id']}/download",
@@ -371,9 +382,10 @@ def test_redeemed_cdk_redelivers_only_its_accounts_without_validation(client, ad
     assert download.status_code == 200, download.text
     with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
         names = archive.namelist()
+        assert _read_credentials_summary(archive) == f"{delivered_accounts[0]['email']}--------\n"
     expected_email = delivered_accounts[0]["email"]
     other_email = other_accounts[0]["email"]
-    assert names == [f"cpa/{expected_email}.json", f"sub2api/{expected_email}_sub2api.json"]
+    assert names == [f"cpa/{expected_email}.json", f"sub2api/{expected_email}_sub2api.json", names[-1]]
     assert all(other_email not in name for name in names)
     cdk_after_redelivery = client.get(
         "/api/v1/admin/cdks",
@@ -602,7 +614,8 @@ def test_single_json_delivery_defaults_to_cpa_and_sub2api_zip(client, admin_head
     assert result.headers["content-type"].startswith("application/zip")
     with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
         names = archive.namelist()
-        assert names == ["cpa/user-0@example.com.json", "sub2api/user-0@example.com_sub2api.json"]
+        assert names == ["cpa/user-0@example.com.json", "sub2api/user-0@example.com_sub2api.json", names[-1]]
+        assert _read_credentials_summary(archive) == "user-0@example.com--------\n"
 
 
 def test_json_delivery_replays_cpa_and_sub2api_source_profiles(client, admin_headers):
@@ -698,6 +711,10 @@ def test_json_delivery_replays_cpa_and_sub2api_source_profiles(client, admin_hea
         assert len(sub2api_names) == 2
         cpa_payloads = [json.loads(archive.read(name)) for name in cpa_names]
         sub2api_payloads = [json.loads(archive.read(name)) for name in sub2api_names]
+        assert set(_read_credentials_summary(archive).splitlines()) == {
+            f"{cpa_email}----cpa-password----cpa-two-factor",
+            f"{sub2api_email}----sub2api-password----sub2api-two-factor",
+        }
 
     cpa_payload = next(payload for payload in cpa_payloads if payload["email"] == cpa_email)
     assert cpa_payload["password"] == "cpa-password"

@@ -14,6 +14,8 @@ from app.models import Account, CDK, OperationLog, OperationTask, Redemption, ut
 from app.services.operations import cleanup_operation_data, export_directory, mark_interrupted_tasks
 from app.services.validator import ValidationResult
 
+from test_workflows import _read_credentials_summary
+
 
 def _import_accounts(client, admin_headers, count: int = 1):
     records = [
@@ -225,6 +227,10 @@ def test_public_export_task_reports_progress_and_supports_range_download(client,
     assert download.headers["accept-ranges"] == "bytes"
     with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
         assert len([name for name in archive.namelist() if name.startswith("cpa/")]) == 2
+        assert set(_read_credentials_summary(archive).splitlines()) == {
+            "task-user-0@example.com--------",
+            "task-user-1@example.com--------",
+        }
 
     partial = client.get(
         f"/api/v1/redemptions/{redemption_body['id']}/export/{export_task['id']}/download",

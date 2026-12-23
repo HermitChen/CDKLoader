@@ -71,6 +71,29 @@ def test_invalid_txt_does_not_echo_token(settings):
     assert "only-two-fields" not in batch.errors[0].message
 
 
+def test_exported_credentials_summary_is_skipped_when_reimporting_zip(settings):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("cpa/person@example.com.json", json.dumps(_json_account()))
+        archive.writestr(
+            "accounts_email_password_2fa_20261223_231055.txt",
+            "person@example.com----password----two-factor-secret\n",
+        )
+    batch = parse_import_file("accounts.zip", buffer.getvalue(), settings)
+    assert not batch.errors
+    assert len(batch.records) == 1
+    assert batch.records[0].refresh_token == "refresh-token"
+
+
+def test_exported_credentials_summary_cannot_be_imported_as_refresh_tokens(settings):
+    with pytest.raises(ImportParseException, match="清单不含令牌"):
+        parse_import_file(
+            "accounts_email_password_2fa_20261223_231055.txt",
+            b"person@example.com----password----two-factor-secret\n",
+            settings,
+        )
+
+
 def test_cpa_proxy_url_is_stored_as_account_proxy(settings):
     batch = parse_import_file(
         "account.json",

@@ -324,7 +324,14 @@ def _parse_csv(filename: str, content: bytes, source_locator: str = "") -> Parse
     return batch
 
 
+def _is_credentials_summary(filename: str) -> bool:
+    path = PurePosixPath(filename)
+    return path.name.startswith("accounts_email_password_2fa_") and path.suffix.lower() == ".txt"
+
+
 def _parse_txt(filename: str, content: bytes, source_locator: str = "") -> ParsedBatch:
+    if _is_credentials_summary(filename):
+        raise ImportParseException("账号密码 2FA 清单不含令牌，请导入原始 JSON 或完整 ZIP")
     batch = ParsedBatch(formats={"txt"})
     try:
         lines = content.decode("utf-8-sig").splitlines()
@@ -384,6 +391,8 @@ def _parse_zip(filename: str, content: bytes, settings: Settings) -> ParsedBatch
 
         for info in members:
             if info.filename.endswith("/"):
+                continue
+            if _is_credentials_summary(info.filename):
                 continue
             nested_name = f"{filename}!{info.filename}"
             suffix = PurePosixPath(info.filename).suffix.lower()

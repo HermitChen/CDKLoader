@@ -385,6 +385,26 @@ def _write_source_profile_entries(
         archive.writestr(f"sub2api/{stem}_sub2api.json", _render_sub2api(account, security))
 
 
+def _write_credentials_summary(
+    archive: zipfile.ZipFile,
+    accounts: list[Account],
+    security: SecurityManager,
+) -> None:
+    if not accounts:
+        return
+    records = [
+        {
+            "email": account.email or "",
+            "password": _decrypt(account, security, "password"),
+            "two_factor": _decrypt(account, security, "two_factor"),
+        }
+        for account in accounts
+    ]
+    body, _, _ = _render(records, "txt")
+    filename = f"accounts_email_password_2fa_{china_now().strftime('%Y%m%d_%H%M%S')}.txt"
+    archive.writestr(filename, body)
+
+
 def build_account_archive(
     accounts: list[Account],
     security: SecurityManager,
@@ -399,6 +419,7 @@ def build_account_archive(
             security,
             used_stems,
         )
+        _write_credentials_summary(archive, accounts, security)
         for filename, content in additional_files or []:
             archive.writestr(filename, content)
     return buffer.getvalue(), _timestamped_zip_filename(), "application/zip"
@@ -425,13 +446,16 @@ def build_delivery_archive_to_path(
     total = len(deliveries)
     processed = 0
     used_stems: set[str] = set()
+    json_accounts: list[Account] = []
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
         for cdk_id, settings in sorted(cdk_settings.items(), key=lambda item: item[1].ordinal):
             cdk_deliveries = deliveries_by_cdk[cdk_id]
             if settings.export_format == "json":
+                accounts = [delivery.account for delivery in cdk_deliveries]
+                json_accounts.extend(accounts)
                 _write_source_profile_entries(
                     archive,
-                    [delivery.account for delivery in cdk_deliveries],
+                    accounts,
                     security,
                     used_stems,
                 )
@@ -449,6 +473,7 @@ def build_delivery_archive_to_path(
                     on_progress(processed, total)
             body, extension, _ = _render(records, settings.export_format)
             archive.writestr(f"accounts_{settings.cdk_prefix}.{extension}", body)
+        _write_credentials_summary(archive, json_accounts, security)
 
     return target.name, "application/zip", total
 
